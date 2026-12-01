@@ -54,23 +54,29 @@ __device__ inline size_t inbox_offset(uint64_t epoch, int world_size, size_t cap
   return sizeof(State) + (epoch & 1) * world_size * capacity;
 }
 
-__device__ inline void init_kernel(ccoWindow_t win, const ccoDevComm* comm, int32_t* ok_flag) {
+// Every peer needs a signal pool and a handle for each queue.
+__device__ inline bool connected(const ccoDevComm* comm) {
   const auto& sdma = comm->sdma;
   const int ranks = comm->lsaSize;
-  *ok_flag = 0;
   if (ranks < 2 || ranks > kMaxRanks || !sdma.signalBuf || !sdma.peerSignalPtrs ||
       !sdma.deviceHandles ||
       (sdma.sdmaNumQueue != 1 && sdma.sdmaNumQueue != 2 && sdma.sdmaNumQueue != 4)) {
-    return;
+    return false;
   }
   // The host queue count alone cannot detect a disconnected pair.
   for (int peer = 0; peer < ranks; ++peer) {
     if (peer == comm->lsaRank) continue;
-    if (!sdma.peerSignalPtrs[peer]) return;
+    if (!sdma.peerSignalPtrs[peer]) return false;
     for (uint32_t q = 0; q < sdma.sdmaNumQueue; ++q) {
-      if (!sdma.deviceHandles[peer * sdma.sdmaNumQueue + q]) return;
+      if (!sdma.deviceHandles[peer * sdma.sdmaNumQueue + q]) return false;
     }
   }
+  return true;
+}
+
+__device__ inline void init_kernel(ccoWindow_t win, const ccoDevComm* comm, int32_t* ok_flag) {
+  *ok_flag = 0;
+  if (!connected(comm)) return;
   auto* state = static_cast<State*>(ccoGetLocalPtr(win));
   *state = State{};
   state->dev_epoch = state->consume_epoch = 1;

@@ -38,6 +38,20 @@ def _load_module():
     return load_hip_module("cco_sdma_collectives", init_shmem=False)
 
 
+def _check_tensor(tensor, device):
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or tensor.device != device
+        or tensor.layout != torch.strided
+        or tensor.ndim == 0
+        or not tensor.is_contiguous()
+        or tensor.is_conj()
+        or tensor.is_neg()
+        or tensor.data_ptr() % PACK_BYTES
+    ):
+        raise ValueError("expected a contiguous 16-byte-aligned HIP tensor")
+
+
 class CcoSdmaInbox:
     """Own a symmetric window and its device communicator, not the host ``comm``.
 
@@ -153,7 +167,7 @@ class CcoSdmaInbox:
             agree(False)
             raise
         if not agree(True):
-            raise RuntimeError("CcoSdmaInbox setup failed on another rank")
+            raise RuntimeError("CCO SDMA setup failed on another rank")
         return result
 
     def _init(self, queues):
@@ -284,17 +298,7 @@ class _Collective:
             raise ValueError("use the inbox stream and its current HIP device")
 
     def _check_tensor(self, tensor):
-        if (
-            not isinstance(tensor, torch.Tensor)
-            or tensor.device != self.inbox.stream.device
-            or tensor.layout != torch.strided
-            or tensor.ndim == 0
-            or not tensor.is_contiguous()
-            or tensor.is_conj()
-            or tensor.is_neg()
-            or tensor.data_ptr() % PACK_BYTES
-        ):
-            raise ValueError("expected a contiguous 16-byte-aligned HIP tensor")
+        _check_tensor(tensor, self.inbox.stream.device)
 
     def _check_shard(self, shard_bytes):
         if not 0 < shard_bytes <= self.inbox.capacity or shard_bytes % PACK_BYTES:
