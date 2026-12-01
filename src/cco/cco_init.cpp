@@ -190,18 +190,7 @@ static size_t AlignUp(size_t x, size_t align) { return (x + align - 1) & ~(align
 static constexpr size_t kMrPadThreshold = 2ULL << 30;
 static constexpr size_t kMrPadAlign = 2ULL << 20;
 
-// Symmetric-window VMM allocation type. Default = uncached (fine-grained),
-// matching mori-shmem's hipDeviceMallocUncached heap: P2P remote reads/writes
-// stay coherent over the fabric without coarse-grained L2 coherence handling.
-// Opt out with CCO_UNCACHED_WINDOW=0 (reverts to coarse-grained pinned memory).
-// MUST be used for BOTH the granularity query and the actual hipMemCreate so
-// the granularity matches the allocation.
-static hipMemAllocationType CcoWindowAllocType() {
-  static const bool cached = [] {
-    const char* e = getenv("CCO_UNCACHED_WINDOW");
-    return e && atoi(e) == 0;
-  }();
-  if (cached) return hipMemAllocationTypePinned;
+static hipMemAllocationType CcoUncachedWindowAllocType() {
   // hipMemAllocationTypeUncached was added on 2025-09-11 (HIP_VERSION > 70051831).
   // Guard the symbol so CCO still builds on older ROCm (e.g. 7.0.0); mirror the
   // shmem path in symmetric_memory.cpp: use the raw value 0x40000000 on the
@@ -224,6 +213,16 @@ static hipMemAllocationType CcoWindowAllocType() {
       "hipMemAllocationTypeUncached; falling back to Pinned memory");
   return hipMemAllocationTypePinned;
 #endif
+}
+
+// Symmetric-window VMM defaults to uncached (fine-grained) so remote P2P
+// accesses stay coherent. CCO_UNCACHED_WINDOW=0 selects coarse-grained pinned memory.
+static hipMemAllocationType CcoWindowAllocType() {
+  static const auto type = [] {
+    const char* e = getenv("CCO_UNCACHED_WINDOW");
+    return e && atoi(e) == 0 ? hipMemAllocationTypePinned : CcoUncachedWindowAllocType();
+  }();
+  return type;
 }
 
 // Local slot base = the VA where this rank's slice of the flat VA starts.
@@ -830,7 +829,8 @@ int ccoCommDestroy(ccoComm* comm) {
 /*                              ccoMemAlloc                                */
 /* ========================================================================== */
 
-int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
+static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
+                               hipMemAllocationType allocType) {
   if (outPtr == nullptr) {
     MORI_SHMEM_ERROR("ccoMemAlloc: outPtr is NULL");
     return -1;
@@ -840,10 +840,50 @@ int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
     return 0;
   }
 
+  hipMemAllocationProp allocProp = {};
+  allocProp.type = allocType;
+  allocProp.requestedHandleType = static_cast<hipMemAllocationHandleType>(comm->handleType);
+  allocProp.location.type = hipMemLocationTypeDevice;
+  allocProp.location.id = comm->hipDev;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  // gpuDirectRDMACapable VMM can fail hipMemSetAccess under concurrent multi-process
+  // allocation on some archs/drivers (observed: gfx942 multi-rank -> invalid argument).
+  // Allow disabling via CCO_GDR_CAPABLE=0 to fall back to a plain device allocation.
+  {
+    const char* _gdr = getenv("CCO_GDR_CAPABLE");
+    allocProp.allocFlags.gpuDirectRDMACapable = (_gdr && atoi(_gdr) == 0) ? 0 : 1;
+  }
+#endif
+
+  // Reuse CommCreate's query for the default type; check overrides with their own properties.
+  size_t granularity = comm->vmmGranularity;
+  if (allocType != CcoWindowAllocType()) {
+    vmmProcessLock vmmLock;
+    hipError_t err = hipMemGetAllocationGranularity(&granularity, &allocProp,
+                                                    hipMemAllocationGranularityRecommended);
+    if (err != hipSuccess || granularity == 0) {
+      MORI_SHMEM_ERROR("ccoMemAlloc: could not query allocation granularity: {}",
+                       hipGetErrorString(err));
+      return -1;
+    }
+    // The flat VA is only guaranteed aligned to vmmGranularity. Do not align
+    // the slot to a larger boundary: the offset could then differ across ranks.
+    if (granularity > comm->vmmGranularity) {
+      size_t minimum = 0;
+      err =
+          hipMemGetAllocationGranularity(&minimum, &allocProp, hipMemAllocationGranularityMinimum);
+      if (err != hipSuccess || minimum == 0 || comm->vmmGranularity % minimum != 0) {
+        MORI_SHMEM_ERROR(
+            "ccoMemAlloc: minimum granularity {} incompatible with flat VA alignment {}: {}",
+            minimum, comm->vmmGranularity, hipGetErrorString(err));
+        return -1;
+      }
+    }
+  }
+
   // ionic MRs over a >2 GiB VMM allocation that is not a 2 MiB multiple fail with ENOMEM.
-  // Only the physical size is padded; the slot keeps vmmGranularity alignment, which is what
-  // keeps slotOffset identical across ranks (flatBase is only reserved at that alignment).
-  size_t alignedSize = AlignUp(size, comm->vmmGranularity);
+  // Only the physical size is padded; the slot keeps vmmGranularity alignment.
+  size_t alignedSize = AlignUp(size, std::max(granularity, comm->vmmGranularity));
   if (size > kMrPadThreshold) alignedSize = AlignUp(alignedSize, kMrPadAlign);
 
   // Reserve a slot via first-fit in the per-rank HeapVAManager. The returned
@@ -869,20 +909,6 @@ int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
   auto rollbackSlot = [&]() { (void)comm->vaManager->Free(slotAddr); };
 
   const bool useFabric = (comm->handleType == static_cast<int>(hipMemHandleTypeFabricCompat));
-  hipMemAllocationProp allocProp = {};
-  allocProp.type = CcoWindowAllocType();
-  allocProp.requestedHandleType = static_cast<hipMemAllocationHandleType>(comm->handleType);
-  allocProp.location.type = hipMemLocationTypeDevice;
-  allocProp.location.id = comm->hipDev;
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-  // gpuDirectRDMACapable VMM can fail hipMemSetAccess under concurrent multi-process
-  // allocation on some archs/drivers (observed: gfx942 multi-rank -> invalid argument).
-  // Allow disabling via CCO_GDR_CAPABLE=0 to fall back to a plain device allocation.
-  {
-    const char* _gdr = getenv("CCO_GDR_CAPABLE");
-    allocProp.allocFlags.gpuDirectRDMACapable = (_gdr && atoi(_gdr) == 0) ? 0 : 1;
-  }
-#endif
 
   hipMemGenericAllocationHandle_t physHandle = 0;
   hipError_t err = hipSuccess;
@@ -967,6 +993,15 @@ int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
   *outPtr = localVa;
   MORI_SHMEM_TRACE("ccoMemAlloc: done, localPtr={}", localVa);
   return 0;
+}
+
+int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
+  return ccoMemAllocWithType(comm, size, outPtr, CcoWindowAllocType());
+}
+
+int ccoMemAllocCached(ccoComm* comm, size_t size, void** outPtr, bool cached) {
+  return ccoMemAllocWithType(comm, size, outPtr,
+                             cached ? hipMemAllocationTypePinned : CcoUncachedWindowAllocType());
 }
 
 /* ========================================================================== */

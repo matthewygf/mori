@@ -958,6 +958,8 @@ int ccoCommDestroy(ccoComm* comm);
 
 // ── Phase 1.5 (optional): VMM allocation + P2P flat-space mapping ──
 int ccoMemAlloc(ccoComm* comm, size_t size, void** ptr);
+// Override the default allocation type. Use the same setting across ranks for symmetric memory.
+int ccoMemAllocCached(ccoComm* comm, size_t size, void** ptr, bool cached);
 int ccoMemFree(ccoComm* comm, void* ptr);
 // Like ccoMemAlloc, but aliases an EXTERNAL HIP VMM allocation (e.g. a
 // torch.symm_mem buffer) into the flat-VA slot instead of allocating: retains its

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import weakref
 from abc import ABC, abstractmethod
+from typing import Optional
 
 import mori.cco.cco as _cco
 
@@ -146,12 +147,15 @@ class CCOResource(ABC):
 
 
 class AllocatedMemory(CCOResource):
-    """Symmetric GPU memory allocated via ``ccoMemAlloc``."""
+    """Symmetric GPU memory allocated by CCO."""
 
-    def __init__(self, comm: Communicator, size: int) -> None:
+    def __init__(self, comm: Communicator, size: int, cached: Optional[bool] = None) -> None:
         super().__init__(comm)
         self._size = size
-        self._ptr = _cco.mem_alloc(comm._raw, size)
+        if cached is None:
+            self._ptr = _cco.mem_alloc(comm._raw, size)
+        else:
+            self._ptr = _cco.mem_alloc_cached(comm._raw, size, bool(cached))
 
     def _deallocate(self) -> None:
         if self._ptr:
@@ -430,9 +434,14 @@ class Communicator:
         if not self.is_valid:
             raise RuntimeError(f"Cannot {op}: Communicator has been destroyed")
 
-    def alloc_mem(self, size: int) -> AllocatedMemory:
+    def alloc_mem(self, size: int, *, cached: Optional[bool] = None) -> AllocatedMemory:
+        """Allocate symmetric GPU memory, using the CCO default if cached is None.
+
+        True requests cached memory; False requests uncached memory when HIP
+        supports it. Use the same setting across ranks for symmetric memory.
+        """
         self._check_valid("alloc_mem")
-        r = AllocatedMemory(self, size)
+        r = AllocatedMemory(self, size, cached=cached)
         self._resources.append(r)
         return r
 

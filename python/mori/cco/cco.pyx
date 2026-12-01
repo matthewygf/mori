@@ -14,7 +14,7 @@ from .cco cimport (
     CCO_GDA_CONNECTION_NONE, CCO_GDA_CONNECTION_FULL,
     CCO_GDA_CONNECTION_CROSSNODE, CCO_GDA_CONNECTION_RAIL,
     ccoGetUniqueId, ccoCommCreate, ccoCommDestroy,
-    ccoMemAlloc, ccoMemImport, ccoMemFree,
+    ccoMemAlloc, ccoMemAllocCached, ccoMemImport, ccoMemFree,
     ccoWindowDeregister, ccoDevCommCreate, ccoDevCommDestroy,
     ccoDevCommCopyToDevice, ccoDevCommFreeDeviceCopy,
     ccoBarrierAll, ccoWindowRegister,
@@ -305,6 +305,19 @@ def mem_alloc(Comm comm, size_t size):
         ret = ccoMemAlloc(comm._ptr, size, &ptr)
     if ret != 0:
         raise RuntimeError(f"ccoMemAlloc failed: {ret}")
+    return <intptr_t>ptr
+
+
+def mem_alloc_cached(Comm comm not None, size_t size, bint cached):
+    """Allocate symmetric GPU memory with an explicit cache preference."""
+    cdef void* ptr = NULL
+    cdef int ret
+    if comm._ptr == NULL:
+        raise RuntimeError("Cannot allocate memory on an uninitialized or destroyed communicator")
+    with nogil:
+        ret = ccoMemAllocCached(comm._ptr, size, &ptr, cached)
+    if ret != 0:
+        raise RuntimeError(f"ccoMemAllocCached failed: {ret}")
     return <intptr_t>ptr
 
 

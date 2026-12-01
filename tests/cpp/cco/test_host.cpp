@@ -120,6 +120,27 @@ static void run_rank(int rank, int nranks, const mori::cco::ccoUniqueId& uid,
     mori::cco::ccoMemFree(comm, b);
   }
 
+  // Phase 1.7: Explicit cached/uncached allocation + window registration.
+  for (bool cached : {true, false}) {
+    void* cbuf = nullptr;
+    mori::cco::ccoWindow_t cwin = nullptr;
+    if (mori::cco::ccoMemAllocCached(comm, WINDOW_SIZE, &cbuf, cached) != 0 || cbuf == nullptr) {
+      snprintf(result->detail, sizeof(result->detail), "MemAllocCached(%d) failed", cached);
+      mori::cco::ccoMemFree(comm, buf);
+      mori::cco::ccoCommDestroy(comm);
+      return;
+    }
+    if (mori::cco::ccoWindowRegister(comm, cbuf, WINDOW_SIZE, &cwin) != 0) {
+      snprintf(result->detail, sizeof(result->detail), "WindowRegister(cached=%d) failed", cached);
+      mori::cco::ccoMemFree(comm, cbuf);
+      mori::cco::ccoMemFree(comm, buf);
+      mori::cco::ccoCommDestroy(comm);
+      return;
+    }
+    mori::cco::ccoWindowDeregister(comm, cwin);
+    mori::cco::ccoMemFree(comm, cbuf);
+  }
+
   // Write unique pattern: byte[0] = (rank+1)*10
   std::vector<uint8_t> pattern(WINDOW_SIZE);
   for (size_t i = 0; i < WINDOW_SIZE; i++) {
